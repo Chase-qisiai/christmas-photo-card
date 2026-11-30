@@ -95,6 +95,17 @@
         background: radial-gradient(ellipse at 50% 55%, #193523, #080c0a 60%, #000);
       }
 
+      #gesture-status {
+        position: fixed;
+        z-index: 11;
+        bottom: 65px;
+        inset-inline: 12px;
+        text-align: center;
+        color: #ffe1a0;
+        text-shadow: 0 1px 6px #000;
+        font: 14px system-ui, sans-serif;
+        pointer-events: none;
+      }
       #webcam-wrapper {
         position: absolute;
         bottom: 40px;
@@ -123,8 +134,9 @@
 
     <div class="controls">
       <button id="open-gallery" type="button">查看照片</button>
-      <button id="enable-gestures" type="button" hidden>开启手势</button>
+      <button id="enable-gestures" type="button">开启手势</button>
     </div>
+    <p id="gesture-status" role="status" hidden></p>
     <dialog id="gallery" aria-label="圣诞照片">
       <img id="gallery-photo" alt="" />
       <p id="gallery-count" aria-live="polite"></p>
@@ -154,6 +166,12 @@
         showGalleryPhoto(0);
         gallery.showModal();
       };
+      document.getElementById("enable-gestures").addEventListener("click", () => {
+        if (document.documentElement.dataset.gestureModule === "ready") return;
+        const status = document.getElementById("gesture-status");
+        status.hidden = false;
+        status.textContent = "请在 Chrome 或 Edge 中打开贺卡，并保持联网以加载 3D 动画和手势识别。";
+      });
       const previousPhoto = document.getElementById("previous-photo");
       const nextPhoto = document.getElementById("next-photo");
       previousPhoto.hidden = nextPhoto.hidden = cardPhotos.length === 1;
@@ -166,8 +184,7 @@
     </script>
 
     <div id="webcam-wrapper">
-      <video id="webcam" autoplay playsinline style="display: none"></video>
-      <canvas id="webcam-preview"></canvas>
+      <video id="webcam" autoplay muted playsinline></video>
     </div>
 
     <script type="module">
@@ -212,13 +229,16 @@
         lastSwipeTime: 0,
       };
 
+      document.documentElement.dataset.gestureModule = "ready";
       let scene, camera, renderer, composer;
       let mainGroup;
       let clock = new THREE.Clock();
       let particleSystem = [];
       let photoMeshGroup = new THREE.Group();
       let photoParticles = []; // Cache list of photos for easy flipping
-      let handLandmarker, video, webcamCanvas;
+      let handLandmarker, video, cameraStream;
+      let gestureFrame = 0;
+      let lastVideoTime = -1;
       let caneTexture;
 
       async function init() {
@@ -584,47 +604,74 @@
         photoParticles.push(p); // Add to separate list for navigation
       }
 
-      async function initMediaPipe() {
-        const { FilesetResolver, HandLandmarker } = await import(
-          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm"
-        );
-        video = document.getElementById("webcam");
-        webcamCanvas = document.getElementById("webcam-preview");
+      const gestureButton = document.getElementById("enable-gestures");
+      const gestureStatus = document.getElementById("gesture-status");
 
+      function setGestureStatus(message) {
+        gestureStatus.textContent = message;
+        gestureStatus.hidden = !message;
+      }
+
+      function stopGestures() {
+        cancelAnimationFrame(gestureFrame);
+        cameraStream?.getTracks().forEach((track) => track.stop());
+        cameraStream = null;
+        if (video) video.srcObject = null;
+        handLandmarker?.close();
+        handLandmarker = null;
+        lastVideoTime = -1;
+        STATE.hand.detected = false;
+        gestureButton.textContent = "开启手势";
+      }
+
+      async function startGestures() {
+        // Request permission directly from the click, before loading external assets.
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user" },
+          audio: false,
+        });
+        video = document.getElementById("webcam");
+        video.srcObject = cameraStream;
+        await video.play();
+
+        setGestureStatus("正在加载手势识别");
+        const { FilesetResolver, HandLandmarker } = await import(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs"
+        );
         const vision = await FilesetResolver.forVisionTasks(
           "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
         );
-        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        const options = {
           baseOptions: {
-            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
-            delegate: "GPU",
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "CPU",
           },
           runningMode: "VIDEO",
           numHands: 1,
+        };
+        handLandmarker = await HandLandmarker.createFromOptions(vision, options);
+        cameraStream.getVideoTracks().forEach((track) => {
+          track.addEventListener("ended", () => {
+            stopGestures();
+            setGestureStatus("摄像头已断开，可以重新开启手势。");
+          }, { once: true });
         });
-
-        if (navigator.mediaDevices?.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            video: true,
-          });
-          video.srcObject = stream;
-          requestAnimationFrame(predictWebcam);
-        }
+        gestureFrame = requestAnimationFrame(predictWebcam);
       }
 
-      let lastVideoTime = -1;
-      async function predictWebcam() {
-        if (video.currentTime !== lastVideoTime) {
-          lastVideoTime = video.currentTime;
-          if (handLandmarker) {
-            const result = handLandmarker.detectForVideo(
-              video,
-              performance.now()
-            );
-            processGestures(result);
+      function predictWebcam(timestamp) {
+        try {
+          if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+              video.currentTime !== lastVideoTime) {
+            lastVideoTime = video.currentTime;
+            processGestures(handLandmarker.detectForVideo(video, timestamp));
           }
+          gestureFrame = requestAnimationFrame(predictWebcam);
+        } catch (error) {
+          console.warn(error);
+          stopGestures();
+          setGestureStatus("手势识别中断，可以重新开启。");
         }
-        requestAnimationFrame(predictWebcam);
       }
 
       function processGestures(result) {
@@ -721,23 +768,40 @@
           renderer.setSize(window.innerWidth, window.innerHeight);
           composer.setSize(window.innerWidth, window.innerHeight);
         });
-        const gestures = document.getElementById("enable-gestures");
-        if (navigator.mediaDevices?.getUserMedia) {
-          gestures.hidden = false;
-          gestures.addEventListener("click", async () => {
-            gestures.disabled = true;
-            gestures.textContent = "正在开启手势";
-            try {
-              await initMediaPipe();
-              gestures.textContent = "手势已开启";
-            } catch (error) {
-              console.warn(error);
-              gestures.textContent = "重试开启手势";
-              gestures.disabled = false;
-            }
-          });
-        }
       }
+
+      gestureButton.addEventListener("click", async () => {
+        if (cameraStream) {
+          stopGestures();
+          setGestureStatus("");
+          return;
+        }
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setGestureStatus("这个预览无法使用摄像头，请下载贺卡后用 Chrome 或 Edge 打开。");
+          return;
+        }
+
+        gestureButton.disabled = true;
+        setGestureStatus("请在浏览器提示中允许使用摄像头");
+        try {
+          await startGestures();
+          gestureButton.textContent = "关闭手势";
+          setGestureStatus("张开手掌散开圣诞树，握拳收拢，捏合查看照片。");
+        } catch (error) {
+          console.warn(error);
+          stopGestures();
+          const message = {
+            NotAllowedError: "摄像头权限未开启，请在浏览器中允许访问后重试。",
+            NotFoundError: "未找到摄像头，请连接摄像头后重试。",
+            NotReadableError: "无法读取摄像头，请检查系统权限或关闭正在使用摄像头的程序。",
+          }[error.name];
+          setGestureStatus(message || "手势识别加载失败，请检查网络后重试。");
+        } finally {
+          gestureButton.disabled = false;
+        }
+      });
+
+      window.addEventListener("pagehide", stopGestures);
 
       function animate() {
         requestAnimationFrame(animate);
@@ -800,6 +864,7 @@
       }
 
       init().catch((error) => {
+        setGestureStatus("3D 圣诞树加载失败，仍可点击查看照片。");
         console.warn(error);
         document.getElementById("canvas-container").replaceChildren();
       });
